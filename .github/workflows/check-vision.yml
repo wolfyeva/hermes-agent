@@ -1,0 +1,133 @@
+name: Validate Hermes vision routing
+on:
+  push:
+    branches: ['checks/vision-session']
+permissions:
+  contents: read
+jobs:
+  vision:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: f57e4f32094bbec9ccdc05a9e1d1a663b6ceb326
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: ./.github/actions/setup-pm
+        with:
+          packages: pnpm
+          extras: '["all", "anthropic"]'
+          test-environment: 'true'
+      - name: Regression must fail on the original handler
+        run: |
+          git diff --check HEAD^ HEAD
+          git restore --source=HEAD^ -- tools/vision_tools.py
+          rc=0
+          "$HERMES_PYTHON" -m pytest -q tests/tools/test_vision_native_fast_path.py -k learned_tool_image_rejection --tb=short || rc=$?
+          git restore --source=HEAD -- tools/vision_tools.py
+          test "$rc" = 1
+      - name: Test vision and message recovery
+        if: always()
+        run: just test tests/tools/test_vision_native_fast_path.py tests/tools/test_delegate_native_vision.py tests/agent/test_multimodal_tool_content_recovery.py tests/agent/test_custom_providers_vision.py
+      - name: Run required static checks
+        if: always()
+        run: just check --changed --base HEAD^1
+      - name: Test Gemini dispatch after a route switch and rejection
+        if: always()
+        run: |
+          export HERMES_HOME="$(mktemp -d)"
+          "$HERMES_PYTHON" - <<'PY'
+          import asyncio
+          import base64
+          from pathlib import Path
+          from hermes_constants import get_hermes_home
+          
+          home = get_hermes_home()
+          home.mkdir(exist_ok=True, parents=True)
+          (home / "config.yaml").write_text("""model:
+            provider: anthropic
+            default: claude-opus-5-5
+          providers:
+            gemini:
+              models:
+                gemini-helium:
+                  supports_vision: true
+          auxiliary:
+            vision:
+              provider: auto
+          """)
+          png = home / "sample.png"
+          png.write_bytes(base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="))
+          from agent.auxiliary_client import scoped_runtime_main, _read_main_model, _read_main_provider
+          from agent.turn_context import _publish_runtime_main
+          from agent.subagent_lifecycle import bind_subagent_parent
+          from agent.vision_message_prep import VisionMessagePrepMixin
+          from tools.vision_tools import _should_use_native_vision_fast_path
+          from tools.registry import registry
+          
+          agent = VisionMessagePrepMixin()
+          agent.provider = agent.requested_provider = "gemini"
+          agent.model = "gemini-helium"
+          agent.session_id = "local-probe"
+          with bind_subagent_parent(agent), scoped_runtime_main({}):
+              print("Configured route", _read_main_provider(), _read_main_model())
+              _publish_runtime_main(agent)
+              print("Turn route", _read_main_provider(), _read_main_model(), "vision", agent._model_supports_vision(), "list", agent._provider_supports_vision_tool_messages())
+              for learned in (False, True):
+                  native = _should_use_native_vision_fast_path()
+                  print("learned", learned, "native", native)
+                  assert native == (not learned)
+                  if not native:
+                      break
+                  result = registry.dispatch("vision_analyze", {"image_url": str(png), "question":"describe"})
+                  print("result", type(result).__name__, str(result)[:135])
+                  content = agent._tool_result_content_for_active_model("vision_analyze", result)
+                  print("outgoing image", agent._content_has_image_parts(content), type(content).__name__)
+                  if not learned:
+                      assert agent._try_strip_image_parts_from_tool_messages([{"role":"tool","content":content}])
+                  else:
+                      assert not agent._content_has_image_parts(content)
+          PY
+      - name: Exercise hermes -z on both versions with repository loopback transport
+        if: always()
+        run: |
+          export HERMES_HOME="$(mktemp -d)"
+          "$HERMES_PYTHON" -m hermes_cli.main --version
+          cat > "$RUNNER_TEMP/cli_case.py" <<'PY'
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          from PIL import Image
+          from tests.e2e.core.providers._openai_helpers import Home, custom_chat_config, oneshot
+          from tests.fakes.providers.chat_variants import CError, CText, CTools, FakeChatVariantServer
+          import os
+          with TemporaryDirectory() as temp:
+              h = Home(Path(temp))
+              def read(name):
+                  return CTools([("vision_analyze", {"image_url": str(h.project / name), "question":"Describe the color"})])
+              script = [read("a.png"), CError(400, "tool message content must be a string"), read("b.png"), CText("DONE")]
+              with FakeChatVariantServer(script) as srv:
+                  cfg = custom_chat_config(srv.base_url, model="vision-endpoint")
+                  cfg["model"]["supports_vision"] = True
+                  cfg["agent"] = {"auto_recovery_cycles": 0}
+                  h.write(cfg, dotenv={"OPENAI_API_KEY": "loopback"})
+                  for path, color in [("a.png", "red"), ("b.png", "blue")]:
+                      Image.new("RGB",(32,32),color).save(h.project / path)
+                  run = oneshot(h, "Describe a.png and b.png with vision_analyze", "-t", "vision", timeout=90)
+                  print("CLI exit", run.proc.returncode, "response", run.stdout[-150:], run.proc.stderr[-360:])
+                  tool_results = []
+                  for r in srv.requests:
+                      msgs = r["body"].get("messages") or []
+                      results = [m["content"] for m in msgs if m.get("role") == "tool"]
+                      if results and r["kind"]=="main": tool_results.append(results[-1])
+                      print("Wire", r["kind"], r.get("response"), len(results), str(results[-1])[:150] if results else "")
+                  assert len(tool_results) >= 3 and isinstance(tool_results[0],list), tool_results and str(tool_results[0])[:160]
+                  assert ("Image loaded into your context" in str(tool_results[-1])) == (os.environ["LANE"] == "base")
+                  assert run.proc.returncode == 0
+          PY
+          git restore --source=HEAD^ -- tools/vision_tools.py
+          rc=0
+          LANE=base "$HERMES_PYTHON" - < "$RUNNER_TEMP/cli_case.py" || rc=1
+          git restore --source=HEAD -- tools/vision_tools.py
+          LANE=fixed "$HERMES_PYTHON" - < "$RUNNER_TEMP/cli_case.py"
+          exit $rc
