@@ -1,0 +1,83 @@
+name: Validate vision routing on upstream
+on:
+  push:
+    branches: ['checks/vision-repro']
+permissions:
+  contents: read
+jobs:
+  baseline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 24
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 4a3640ef0b22d0588f2d5ddf1ba8531f9c6a11e5
+          fetch-depth: 2400
+          persist-credentials: false
+      - name: Check image routing history
+        run: |
+          git log -p -S '_no_list_tool_content_models' -- agent/vision_message_prep.py tools/vision_tools.py | grep -E '^(commit |    [a-z]|[+-].*(_no_list_tool_content_models|_native_tool_result_images))' | head -60 || true
+          git log -3 --oneline -- agent/vision_message_prep.py tools/vision_tools.py
+      - uses: ./.github/actions/setup-pm
+        with:
+          packages: pnpm
+          extras: '["all", "anthropic"]'
+          test-environment: 'true'
+      - name: Check CLI and vision tool dispatch in an isolated profile
+        run: |
+          export HERMES_HOME="$(mktemp -d)"
+          "$HERMES_PYTHON" -m hermes_cli.main --version
+          "$HERMES_PYTHON" - <<'PY'
+          import asyncio
+          import base64
+          from pathlib import Path
+          from hermes_constants import get_hermes_home
+          
+          home = get_hermes_home()
+          home.mkdir(exist_ok=True, parents=True)
+          (home / "config.yaml").write_text("""model:
+            provider: anthropic
+            default: claude-opus-5-5
+          providers:
+            gemini:
+              models:
+                gemini-helium:
+                  supports_vision: true
+          auxiliary:
+            vision:
+              provider: auto
+          """)
+          png = home / "sample.png"
+          png.write_bytes(base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="))
+          from agent.auxiliary_client import scoped_runtime_main, _read_main_model, _read_main_provider
+          from agent.turn_context import _publish_runtime_main
+          from agent.subagent_lifecycle import bind_subagent_parent
+          from agent.vision_message_prep import VisionMessagePrepMixin
+          from tools.vision_tools import _should_use_native_vision_fast_path
+          from tools.registry import registry
+          
+          agent = VisionMessagePrepMixin()
+          agent.provider = agent.requested_provider = "gemini"
+          agent.model = "gemini-helium"
+          agent.session_id = "local-probe"
+          with bind_subagent_parent(agent), scoped_runtime_main({}):
+              print("Configured route", _read_main_provider(), _read_main_model())
+              _publish_runtime_main(agent)
+              print("Turn route", _read_main_provider(), _read_main_model(), "vision", agent._model_supports_vision(), "list", agent._provider_supports_vision_tool_messages())
+              for learned in (False, True):
+                  native = _should_use_native_vision_fast_path()
+                  print("learned", learned, "native", native)
+                  if not native:
+                      break
+                  result = registry.dispatch("vision_analyze", {"image_url": str(png), "question":"describe"})
+                  print("result", type(result).__name__, str(result)[:135])
+                  content = agent._tool_result_content_for_active_model("vision_analyze", result)
+                  print("outgoing image", agent._content_has_image_parts(content), type(content).__name__)
+                  if not learned:
+                      assert agent._try_strip_image_parts_from_tool_messages([{"role":"tool","content":content}])
+                  else:
+                      assert not agent._content_has_image_parts(content)
+          PY
+      - name: Baseline vision tests
+        if: always()
+        run: just test tests/tools/test_vision_native_fast_path.py tests/tools/test_delegate_native_vision.py
