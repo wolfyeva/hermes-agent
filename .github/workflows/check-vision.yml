@@ -101,7 +101,7 @@ jobs:
           from tests.e2e.core.providers._openai_helpers import Home, custom_chat_config, oneshot
           from tests.fakes.providers.chat_variants import CError, CText, CTools, FakeChatVariantServer
           import os
-          with TemporaryDirectory() as temp:
+          with TemporaryDirectory(dir=os.environ["RUNNER_TEMP"], delete=False) as temp:  # runner owns cleanup after child exit
               h = Home(Path(temp))
               def read(name):
                   return CTools([("vision_analyze", {"image_url": str(h.project / name), "question":"Describe the color"})])
@@ -131,6 +131,7 @@ jobs:
                       assert len(aux) == 1
                       assert json.loads(tool_results[-1]) == {"success": True, "analysis": "Fake title"}
                   assert run.proc.returncode == 0
+                  print("PASS", os.environ["LANE"], "image-bearing auxiliary requests", len(aux))
           PY
           git restore --source=4a3640ef0b22d0588f2d5ddf1ba8531f9c6a11e5 -- tools/vision_tools.py
           rc=0
