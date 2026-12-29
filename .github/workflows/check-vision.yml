@@ -11,8 +11,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: f57e4f32094bbec9ccdc05a9e1d1a663b6ceb326
-          fetch-depth: 2
+          ref: 275355031032f4af261e9afcb3fc73642c76619c
+          fetch-depth: 3
           persist-credentials: false
       - uses: ./.github/actions/setup-pm
         with:
@@ -21,8 +21,8 @@ jobs:
           test-environment: 'true'
       - name: Regression must fail on the original handler
         run: |
-          git diff --check HEAD^ HEAD
-          git restore --source=HEAD^ -- tools/vision_tools.py
+          git diff --check 4a3640ef0b22d0588f2d5ddf1ba8531f9c6a11e5 HEAD
+          git restore --source=4a3640ef0b22d0588f2d5ddf1ba8531f9c6a11e5 -- tools/vision_tools.py
           rc=0
           "$HERMES_PYTHON" -m pytest -q tests/tools/test_vision_native_fast_path.py -k learned_tool_image_rejection --tb=short || rc=$?
           git restore --source=HEAD -- tools/vision_tools.py
@@ -32,7 +32,7 @@ jobs:
         run: just test tests/tools/test_vision_native_fast_path.py tests/tools/test_delegate_native_vision.py tests/agent/test_multimodal_tool_content_recovery.py tests/agent/test_custom_providers_vision.py
       - name: Run required static checks
         if: always()
-        run: just check --changed --base HEAD^1
+        run: just check --changed --base 4a3640ef0b22d0588f2d5ddf1ba8531f9c6a11e5
       - name: Test Gemini dispatch after a route switch and rejection
         if: always()
         run: |
@@ -122,10 +122,17 @@ jobs:
                       if results and r["kind"]=="main": tool_results.append(results[-1])
                       print("Wire", r["kind"], r.get("response"), len(results), str(results[-1])[:150] if results else "")
                   assert len(tool_results) >= 3 and isinstance(tool_results[0],list), tool_results and str(tool_results[0])[:160]
-                  assert ("Image loaded into your context" in str(tool_results[-1])) == (os.environ["LANE"] == "base")
+                  import json
+                  assert any(part.get("type") == "image_url" for part in tool_results[0])
+                  aux = [r for r in srv.requests if r["kind"] == "aux" and "data:image/" in str(r["body"])]
+                  if os.environ["LANE"] == "base":
+                      assert "Image attached natively" in tool_results[-1] and not aux
+                  else:
+                      assert len(aux) == 1
+                      assert json.loads(tool_results[-1]) == {"success": True, "analysis": "Fake title"}
                   assert run.proc.returncode == 0
           PY
-          git restore --source=HEAD^ -- tools/vision_tools.py
+          git restore --source=4a3640ef0b22d0588f2d5ddf1ba8531f9c6a11e5 -- tools/vision_tools.py
           rc=0
           LANE=base "$HERMES_PYTHON" - < "$RUNNER_TEMP/cli_case.py" || rc=1
           git restore --source=HEAD -- tools/vision_tools.py
